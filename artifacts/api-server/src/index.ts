@@ -37,6 +37,41 @@ process.on("uncaughtException", (err: Error) => {
   logger.error({ err }, "UNCAUGHT EXCEPTION — keeping server alive");
 });
 
+// ─── Self-keepalive helpers ─────────────────────────────────────────────────
+// Autoscale hosts (Replit/Manus) scale to ZERO with no inbound traffic,
+// killing bot child processes. Only pings through the PUBLIC domain count;
+// localhost pings are invisible to the router. Resolve the public base from
+// env first, then the Host of the first real inbound request (persisted in
+// platform_settings so it survives restarts), localhost only as last resort.
+let capturedPublicBase: string | null = null;
+let persistedPublicBase: string | null = null;
+
+function normalizePublicBase(raw: string | undefined | null): string | null {
+  let value = raw?.trim();
+  if (!value) return null;
+  value = value.split(",")[0].trim();
+  if (!/^https?:\/\//i.test(value)) value = `https://${value}`;
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1" || host.endsWith(".local")) return null;
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    return null;
+  }
+}
+
+function selectKeepaliveTarget(port: number): { url: string; source: string; isPublic: boolean } {
+  const envKeys = ["PLATFORM_URL", "PUBLIC_URL", "FRONTEND_URL", "APP_URL", "BASE_URL", "MANUS_URL", "MANUS_PUBLIC_URL", "DEPLOYMENT_URL", "RENDER_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN", "VERCEL_URL", "REPLIT_DOMAINS", "REPLIT_DEV_DOMAIN"];
+  for (const key of envKeys) {
+    const base = normalizePublicBase(process.env[key]);
+    if (base) return { url: `${base}/api/healthz`, source: key, isPublic: true };
+  }
+  if (capturedPublicBase) return { url: `${capturedPublicBase}/api/healthz`, source: "inbound-request-host", isPublic: true };
+  if (persistedPublicBase) return { url: `${persistedPublicBase}/api/healthz`, source: "persisted-request-host", isPublic: true };
+  return { url: `http://localhost:${port}/api/healthz`, source: "localhost-fallback", isPublic: false };
+}
+
 async function main() {
   // Initialize session table in PostgreSQL
   await initSessionTable();
@@ -63,6 +98,23 @@ async function main() {
   }
 
   const httpServer = createServer(app);
+
+  // Capture the public Host from real inbound traffic for keepalive.
+  httpServer.on("request", (req) => {
+    const forwardedHost = req.headers["x-forwarded-host"];
+    const host = (Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost) ?? req.headers.host;
+    if (!host || host === capturedPublicBase?.replace(/^https?:\/\//, "")) return;
+    const protoHeader = req.headers["x-forwarded-proto"];
+    const proto = (Array.isArray(protoHeader) ? protoHeader[0] : protoHeader)?.split(",")[0]?.trim() || "https";
+    const base = normalizePublicBase(`${proto}://${host}`);
+    if (!base || base === capturedPublicBase) return;
+    capturedPublicBase = base;
+    logger.info({ keepaliveBase: base }, "Self-keepalive captured public host from inbound request");
+    db.insert(platformSettingsTable)
+      .values({ key: "keepalive_public_url", value: base } as any)
+      .onConflictDoUpdate({ target: platformSettingsTable.key, set: { value: base } })
+      .catch((err) => logger.warn({ err }, "Could not persist keepalive public URL"));
+  });
 
   const io = new SocketIOServer(httpServer, {
     path: "/api/ws/socket.io",
@@ -256,34 +308,38 @@ async function main() {
       });
 
     // ─── Self-keepalive ────────────────────────────────────────────────────
-    // Replit Autoscale scales to ZERO instances when there is no inbound
-    // traffic — which kills all bot child processes.  To prevent this we
-    // ping our own health endpoint every 30 seconds.
-    //
-    // IMPORTANT: localhost pings are invisible to Replit's autoscale router.
-    // Only requests that arrive through the public domain count as "traffic."
-    // Priority order for the keepalive target:
-    //   1. PLATFORM_URL env var — explicit production URL set by the operator
-    //      e.g. https://bot-deployment-platform.replit.app
-    //   2. REPLIT_DOMAINS — automatically set by Replit to the deployment domain
-    //   3. localhost — development fallback only
-    const explicitUrl = process.env["PLATFORM_URL"]?.trim();
-    const replitDomain = process.env["REPLIT_DOMAINS"]?.split(",")[0]?.trim();
-    const keepaliveUrl = explicitUrl
-      ? (explicitUrl.endsWith("/api/healthz") ? explicitUrl : `${explicitUrl.replace(/\/$/, "")}/api/healthz`)
-      : replitDomain
-        ? `https://${replitDomain}/api/healthz`
-        : `http://localhost:${port}/api/healthz`;
-
-    const KEEPALIVE_INTERVAL_MS = 30 * 1000;
-    setInterval(async () => {
-      try {
-        await fetch(keepaliveUrl);
-      } catch {
-        // Transient network hiccup — not a problem, next ping will work
+    // Ping the PUBLIC /api/healthz so the autoscale router sees traffic and
+    // does not scale to zero (which kills bot children). Target is resolved
+    // on every ping: env (PLATFORM_URL etc.) -> captured inbound Host ->
+    // persisted Host -> localhost (warned loudly, does NOT prevent sleep).
+    const intervalMs = Math.min(60_000, Math.max(10_000, Number(process.env["KEEPALIVE_INTERVAL_MS"]) || 25_000));
+    let lastTarget = "";
+    let lastOk: boolean | null = null;
+    const pingKeepalive = async () => {
+      const target = selectKeepaliveTarget(port);
+      if (target.url !== lastTarget) {
+        lastTarget = target.url;
+        if (target.isPublic) logger.info({ keepaliveUrl: target.url, source: target.source, intervalMs }, "Self-keepalive target");
+        else logger.warn({ keepaliveUrl: target.url }, "Self-keepalive WARNING: no public URL known (set PLATFORM_URL) — localhost pings do NOT stop the host sleeping; bots will die until the next page visit");
       }
-    }, KEEPALIVE_INTERVAL_MS);
-    logger.info({ keepaliveUrl }, "Self-keepalive started (pings every 30s)");
+      try {
+        const res = await fetch(target.url, {
+          headers: { "user-agent": "BeraHost-Keepalive/1.0", "cache-control": "no-cache" },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) throw new Error(`healthz HTTP ${res.status}`);
+        if (lastOk !== true) logger.info({ keepaliveUrl: target.url, source: target.source }, "Self-keepalive ping OK");
+        lastOk = true;
+      } catch (err) {
+        if (lastOk !== false) logger.warn({ err, keepaliveUrl: target.url }, "Self-keepalive ping failed (will retry next interval)");
+        lastOk = false;
+      }
+    };
+    db.select().from(platformSettingsTable).where(eq(platformSettingsTable.key, "keepalive_public_url"))
+      .then(([row]) => { persistedPublicBase = normalizePublicBase(typeof row?.value === "string" ? row.value : null); })
+      .catch(() => {})
+      .finally(() => { void pingKeepalive(); setInterval(() => { void pingKeepalive(); }, intervalMs); });
+    logger.info({ intervalMs }, "Self-keepalive started");
 
     // ─── Scheduled restarts cron ───────────────────────────────────────────
     // Check every minute for deployments that need a scheduled restart
