@@ -568,25 +568,6 @@ export async function startBotProcess(
 ): Promise<{ pid: number }> {
   const deployPath = `/tmp/berahost_dep_${deploymentId}`;
 
-  // cloud-bera uses WHATSAPP_PAIRING_NUMBER and OWNER_IDS.  The older
-  // BERAHOST form uses PHONE_NUMBER / OWNER_NUMBER, so normalize both forms
-  // before writing .env or spawning the child process.
-  const pairingNumber = String(
-    envVars.WHATSAPP_PAIRING_NUMBER ||
-    envVars.PHONE_NUMBER ||
-    envVars.OWNER_NUMBER ||
-    envVars.OWNER ||
-    envVars.OWNER_IDS ||
-    "",
-  ).replace(/\D/g, "");
-  if (pairingNumber) {
-    if (!envVars.WHATSAPP_PAIRING_NUMBER) envVars.WHATSAPP_PAIRING_NUMBER = pairingNumber;
-    if (!envVars.OWNER_IDS) envVars.OWNER_IDS = pairingNumber;
-  }
-  if (!envVars.BERA_SESSION_DIR) {
-    envVars.BERA_SESSION_DIR = path.join(deployPath, "session");
-  }
-
   // Double-deploy guard: if this deploymentId is already being started, skip silently.
   // This prevents the user clicking Deploy twice or auto-restart racing with a manual start.
   if (startingDeployments.has(deploymentId)) {
@@ -726,24 +707,8 @@ export async function startBotProcess(
     // means subsequent deploys of the same bot skip the full npm download.
     // Hard links inside /tmp are instantaneous — no actual data copy, just
     // new directory entries pointing to the same inodes.
-    const packageJsonPath = path.join(deployPath, "package.json");
-    let packageJson: { name?: string; engines?: { node?: string }; scripts?: { start?: string }; packageManager?: string } = {};
-    try { packageJson = JSON.parse(await fs.readFile(packageJsonPath, "utf8")); } catch { /* start command fallback handles this */ }
-    const hasNpmLock = await fs.access(path.join(deployPath, "package-lock.json")).then(() => true).catch(() => false);
-    const isCloudBera = /github\.com\/bera-tech-ai\/cloud-bera(?:\.git)?\/?$/i.test(repoUrl)
-      || packageJson.name === "bera-ai-v3";
-    const nodeMajor = Number(process.versions.node.split(".")[0]);
-    if (isCloudBera && (nodeMajor < 22 || (nodeMajor === 22 && Number(process.versions.node.split(".")[1]) < 12))) {
-      throw new Error(`cloud-bera requires Node.js >=22.12.0; BERAHOST is running ${process.version}.`);
-    }
-
-    // Never reuse a native-module cache across Node major versions or CPU
-    // architectures.  cloud-bera has a package-lock.json, so it gets a clean
-    // npm ci install instead of the old pnpm/--ignore-scripts path.
-    const cacheKey = `bot_${depInfo?.botId ?? "0"}_node${nodeMajor}_${process.platform}_${process.arch}`;
+    const cacheKey = `bot_${depInfo?.botId ?? "0"}`;
     const nmCacheDir = `/tmp/berahost_nm_cache/${cacheKey}`;
-    const useNpmLockInstall = hasNpmLock || isCloudBera;
-    const useDependencyCache = !useNpmLockInstall;
     // When the node_modules cache is present we restore it via hard links (instant)
     // and then run `npm install --prefer-offline --ignore-scripts`.
     // The --ignore-scripts flag is critical: native modules like better-sqlite3 and
@@ -755,21 +720,18 @@ export async function startBotProcess(
     //
     // On a FIRST install (no cache) we do NOT skip scripts — native modules need
     // their postinstall steps to download/compile the correct binary for this host.
-    const nmCacheSetup = useDependencyCache ? [
+    const nmCacheSetup = [
       `BERAHOST_CACHE_HIT=0`,
       `if [ -d "${nmCacheDir}" ]; then`,
       `  echo "[BERAHOST] Restoring node_modules from cache (${cacheKey})..."`,
-      // Remove a stale file or partial directory before restoring hard links;
-      // otherwise pnpm/npm can fail with ENOTDIR at node_modules.
+      // A previous failed install can leave a regular file at node_modules.
+      // Remove the target before cp -al so pnpm never hits ENOTDIR.
       `  rm -rf "${deployPath}/node_modules"`,
       `  cp -al "${nmCacheDir}" "${deployPath}/node_modules" 2>/dev/null || true`,
       `  BERAHOST_CACHE_HIT=1`,
       `fi`,
-    ].join("\n") : [
-      `BERAHOST_CACHE_HIT=0`,
-      `echo "[BERAHOST] Clean npm install selected (${hasNpmLock ? "package-lock.json detected" : "cloud-bera runtime"})"`,
     ].join("\n");
-    const nmCacheSave = useDependencyCache ? [
+    const nmCacheSave = [
       `echo "[BERAHOST] Updating node_modules cache..."`,
       `mkdir -p /tmp/berahost_nm_cache`,
       // Use a unique tmp name keyed by PID to avoid concurrent-restart mv collisions
@@ -783,7 +745,7 @@ export async function startBotProcess(
       `[ -d "${nmCacheDir}" ] && mv "${nmCacheDir}" "${nmCacheDir}.old" 2>/dev/null || true`,
       `mv "$BERAHOST_CACHE_TMP" "${nmCacheDir}" 2>/dev/null && rm -rf "${nmCacheDir}.old" 2>/dev/null || true`,
       `echo "[BERAHOST] Cache updated."`,
-    ].join("\n") : `true`;
+    ].join("\n");
     // npm install command varies by whether the cache was hit.
     // After a cache-hit install we run a quick integrity check: try to load a
     // handful of common bot dependencies.  If any fail (e.g. fs-extra lib/
@@ -799,13 +761,13 @@ export async function startBotProcess(
     //   --no-sandbox and a system Chromium if available).  Skipping the download
     //   lets the rest of the install complete in seconds.
     // PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: same rationale for playwright.
-    // Keep optional dependencies enabled.  cloud-bera declares native packages
-    // and needs npm to select the correct Linux x64 binaries.
+    // Optional native dependencies are required by cloud-bera.  Do not disable
+    // them: @napi-rs/canvas and sharp must install their Linux x64 binaries.
     const npmInstallEnv =
       `PUPPETEER_SKIP_DOWNLOAD=true ` +
       `PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true ` +
       `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 ` +
-      `npm_config_include=optional ` +
+      `npm_config_optional=true ` +
       // Force public npm registry — Replit's package-firewall.replit.local proxy
       // only exists in the dev environment and causes EAI_AGAIN in production.
       `npm_config_registry=https://registry.npmjs.org `;
@@ -831,49 +793,8 @@ export async function startBotProcess(
       `wait $__BH_HB_PID 2>/dev/null || true`,
     ].join("\n");
 
-    // Shell function that verifies sharp's native binary actually loads.
-    // If it doesn't (missing/wrong-arch .node file), we delete the broken
-    // binary and force-download the correct linux-x64 prebuilt directly via
-    // npm run install inside the sharp package dir (triggers node-pre-gyp).
-    // pnpm rebuild runs the "build" script (source compile) — NOT what we want.
-    // npm run install inside the package dir runs the "install" lifecycle script
-    // which calls node-pre-gyp to download the prebuilt binary from GitHub.
-    const sharpFixFn = [
-      `__bh_fix_sharp() {`,
-      `  if node --input-type=commonjs -e "try{require('./node_modules/sharp');}catch(e){process.exit(1);}" 2>/dev/null; then`,
-      `    echo "[BERAHOST] ./node_modules/sharp already working — skipping"`,
-      `  else`,
-      `    echo "[BERAHOST] sharp binary invalid or missing — reinstalling for linux-x64..."`,
-      // Delete broken binary so node-pre-gyp doesn't skip the download
-      `    find ./node_modules -path "*/sharp/build/Release/*.node" -delete 2>/dev/null || true`,
-      `    SHARP_VERSION=$(node --input-type=commonjs -e "try{console.log(require('./node_modules/sharp/package.json').version);}catch(e){console.log('0.32.6');}" 2>/dev/null || echo "0.32.6")`,
-      // Strategy 1: npm run install inside the sharp package dir — this runs
-      // the "install" lifecycle script (node-pre-gyp download), NOT a source build.
-      `    if [ -d "./node_modules/sharp" ]; then`,
-      `      (cd ./node_modules/sharp && npm_config_platform=linux npm_config_arch=x64 npm_config_registry=https://registry.npmjs.org npm run install 2>/dev/null) || true`,
-      `    fi`,
-      // Strategy 2: if that didn't work, wipe sharp entirely and reinstall fresh
-      // (without --ignore-scripts so postinstall/install scripts run)
-      `    if ! node --input-type=commonjs -e "try{require('./node_modules/sharp');}catch(e){process.exit(1);}" 2>/dev/null; then`,
-      `      rm -rf ./node_modules/sharp 2>/dev/null || true`,
-      `      npm_config_platform=linux npm_config_arch=x64 npm_config_registry=https://registry.npmjs.org \\`,
-      `        npm install "sharp@\${SHARP_VERSION}" --registry=https://registry.npmjs.org 2>/dev/null || \\`,
-      `      npm install --platform=linux --arch=x64 --registry=https://registry.npmjs.org "sharp@\${SHARP_VERSION}" 2>/dev/null || true`,
-      `    fi`,
-      `    node --input-type=commonjs -e "try{require('./node_modules/sharp');console.log('[BERAHOST] sharp OK');}catch(e){console.log('[BERAHOST] WARN: sharp still broken: '+e.message);}" 2>/dev/null || true`,
-      `  fi`,
-      // Fix better-sqlite3 the same way — run its install script inside the package
-      `  if ! node --input-type=commonjs -e "try{require('./node_modules/better-sqlite3');}catch(e){process.exit(1);}" 2>/dev/null; then`,
-      `    if [ -d "./node_modules/better-sqlite3" ]; then`,
-      `      (cd ./node_modules/better-sqlite3 && npm run install 2>/dev/null) || pnpm rebuild better-sqlite3 2>/dev/null || true`,
-      `    fi`,
-      `  fi`,
-      `}`,
-    ].join("\n");
-
-    // A successful package-manager exit is not sufficient for native modules:
-    // optional Linux bindings can still be absent. Treat both loads as a hard
-    // gate and never cache or launch a deployment that cannot require them.
+    // Native verification is a hard gate.  A package name being present is not
+    // enough: both the Linux canvas binding and sharp must actually load.
     const nativeVerifyFn = [
       `__bh_verify_native() {`,
       `  node --input-type=commonjs -e "require('@napi-rs/canvas'); console.log('[BERAHOST] @napi-rs/canvas-linux-x64-gnu OK')" 2>/dev/null || {`,
@@ -888,71 +809,34 @@ export async function startBotProcess(
       `}`,
     ].join("\n");
 
-    const lockfileInstall = useNpmLockInstall
-      ? `${npmInstallEnv}npm ci --include=optional --no-audit --no-fund --registry=https://registry.npmjs.org 2>&1`
-      : `${npmInstallEnv}npm install --include=optional --legacy-peer-deps --no-audit --no-fund --registry=https://registry.npmjs.org 2>&1`;
-    const cachedInstall = `${npmInstallEnv}npm install --prefer-offline --include=optional --no-audit --no-fund --registry=https://registry.npmjs.org 2>&1`;
     const npmInstallCmd = [
       nativeVerifyFn,
-      sharpFixFn,
+      `__bh_install_native() {`,
+      `  ${npmInstallEnv}pnpm install --prefer-offline --no-frozen-lockfile --include=optional --config.optional=true --registry=https://registry.npmjs.org 2>&1 || return 1`,
+      `  __bh_verify_native`,
+      `}`,
       heartbeatCmd,
-      `__BH_INSTALL_RC=0`,
       `if [ "$BERAHOST_CACHE_HIT" = "1" ]; then`,
-      `  ${cachedInstall} || __BH_INSTALL_RC=$?`,
-      // Integrity check — verify that key modules actually resolve correctly.
-      // Checks ONLY modules listed in the bot's own package.json so that bots
-      // that don't have (e.g.) fs-extra never fail the check spuriously.
-      `  if ! node --input-type=commonjs -e "` +
-        `try{` +
-          `var pkg=JSON.parse(require('fs').readFileSync('./package.json','utf8'));` +
-          `var deps=Object.assign({},pkg.dependencies,pkg.optionalDependencies);` +
-          `['fs-extra','axios'].filter(function(m){return deps[m];}).forEach(function(m){` +
-            `try{require(m);}catch(e){if(e.code==='MODULE_NOT_FOUND')throw e;}` +
-          `});` +
-        `}catch(e){process.exit(1);}" 2>/dev/null; then`,
-      `    echo "[BERAHOST] Cache integrity check failed — clearing BERAHOST cache and reinstalling..."`,
+      `  if ! __bh_install_native; then`,
+      `    echo "[BERAHOST] Native cache check failed — clearing cache and reinstalling from scratch..."`,
       `    rm -rf "${nmCacheDir}"`,
-      // Do NOT clear npm's own package cache (~/.npm) — that forces a full
-      // 600-package download which takes 30-50 min and triggers the watchdog.
-      // npm's cache is almost always valid; only the BERAHOST hard-link copy
-      // was corrupted.  --prefer-offline will use npm's cache for the reinstall.
       `    rm -rf node_modules 2>/dev/null || true`,
-      // Use pnpm instead of npm for bot installs. npm 11.x crashes with
-      // "Exit handler never called!" even with --ignore-scripts, leaving
-      // @whiskeysockets/baileys uninstalled. pnpm does not have this bug,
-      // is faster (content-addressable store), and handles peer deps cleanly.
-      `    ${lockfileInstall} || __BH_INSTALL_RC=$?`,
-      `    if [ "$__BH_INSTALL_RC" -eq 0 ]; then __bh_fix_sharp; fi`,
+      `    __bh_install_native || exit 1`,
       `  fi`,
-      // Always verify sharp's native binary after a cache-hit install.
-      // pnpm rebuild silently fails when build tools are missing, so we
-      // instead CHECK if sharp actually loads and, if not, delete the bad
-      // binary and force-download the correct linux-x64 prebuilt binary.
-      `  __bh_fix_sharp`,
       `else`,
-      // No BERAHOST cache hit — clean any partial node_modules left by a
-      // previously interrupted install (fixes ENOTEMPTY on retry).
       `  rm -rf node_modules 2>/dev/null || true`,
-      // Same rationale: pnpm instead of npm, explicit public registry to avoid
-      // Replit's package-firewall.replit.local proxy (EAI_AGAIN in production).
-      `  ${lockfileInstall} || __BH_INSTALL_RC=$?`,
-      `  if [ "$__BH_INSTALL_RC" -eq 0 ]; then __bh_fix_sharp; fi`,
+      `  __bh_install_native || exit 1`,
       `fi`,
-      `if [ "$__BH_INSTALL_RC" -eq 0 ] && ! __bh_verify_native; then`,
-      `  echo "[BERAHOST] Native dependency check failed — clearing cache and reinstalling..."`,
-      `  rm -rf "${nmCacheDir}" node_modules 2>/dev/null || true`,
-      `  ${lockfileInstall} || __BH_INSTALL_RC=$?`,
-      `  if [ "$__BH_INSTALL_RC" -eq 0 ]; then __bh_fix_sharp; __bh_verify_native || __BH_INSTALL_RC=$?; fi`,
-      `fi`,
+      // Never proceed to cache save or bot launch without a final native check.
+      `__bh_verify_native || { echo "[BERAHOST] ERROR: native dependency verification failed; refusing to start bot"; exit 1; }`,
       heartbeatStop,
-      `if [ "$__BH_INSTALL_RC" -ne 0 ]; then echo "[BERAHOST] Dependency installation failed (exit $__BH_INSTALL_RC)."; exit "$__BH_INSTALL_RC"; fi`,
     ].join("\n");
 
-    // Some bot runtimes invoke `pnpm add` themselves. pnpm rejects
+    // Some bot runtimes invoke `pnpm add` themselves.  pnpm rejects
     // --frozen-lockfile for the add command, and the flag can be injected by
-    // a wrapper/config outside the bot source. Put a narrow shim first on
+    // a wrapper/config outside the bot source.  Put a narrow shim first on
     // PATH so only that invalid add flag is removed; pnpm install commands
-    // remain unchanged.
+    // (including BERAHOST's own native install above) are untouched.
     const pnpmCompatShim = [
       `mkdir -p "${deployPath}/.berahost-bin"`,
       `BERAHOST_REAL_PNPM=$(command -v pnpm || true)`,
@@ -1066,6 +950,29 @@ try {
       writable: true,
       value: d.get ? d.get.call(globalThis) : d.value,
     });
+  }
+} catch (_) {}
+
+// Some install/runtime code bypasses PATH and invokes pnpm via an absolute
+// path or through child_process.execFile. Normalize only pnpm add and
+// corepack pnpm add; never alter pnpm install commands.
+try {
+  const cp = require('node:child_process');
+  const normalize = (command, args) => {
+    const cmd = String(command || '');
+    const base = cmd.split(/[\\\\/]/).pop();
+    const a = Array.isArray(args) ? args.slice() : args;
+    const offset = base === 'corepack' && Array.isArray(a) && a[0] === 'pnpm' ? 1 : 0;
+    if (!Array.isArray(a) || !['pnpm', 'corepack'].includes(base) || a[offset] !== 'add') return [cmd, a];
+    return [cmd, a.filter((v, i) => i < offset + 1 || !/^--frozen-lockfile(?:=|$)/.test(String(v)))];
+  };
+  for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) {
+    const original = cp[name];
+    if (typeof original !== 'function') continue;
+    cp[name] = function(command, args, ...rest) {
+      const [nextCommand, nextArgs] = normalize(command, args);
+      return original.call(this, nextCommand, nextArgs, ...rest);
+    };
   }
 } catch (_) {}
 `.trim();
@@ -1311,6 +1218,9 @@ for (const candidate of candidates) {
       preloadPatchCmd,
       wolfPatchCmd,
       npmInstallCmd,
+      // The shell continues after a failed command unless explicitly stopped.
+      // Do not write a bad cache or launch the bot after native verification fails.
+      `if [ $? -ne 0 ]; then echo "[BERAHOST] Dependency installation failed; refusing to continue"; exit 1; fi`,
       nmCacheSave,
       // Wolf bot: set up core/ directory from k-7 GitHub archive (after npm
       // install so adm-zip is available; skipped for non-wolf bots).
