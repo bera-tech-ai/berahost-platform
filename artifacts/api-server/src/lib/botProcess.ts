@@ -783,6 +783,7 @@ export async function startBotProcess(
       `PUPPETEER_SKIP_DOWNLOAD=true ` +
       `PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true ` +
       `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 ` +
+      `YOUTUBE_DL_SKIP_PYTHON_CHECK=1 ` +
       `npm_config_optional=true ` +
       // Force public npm registry — Replit's package-firewall.replit.local proxy
       // only exists in the dev environment and causes EAI_AGAIN in production.
