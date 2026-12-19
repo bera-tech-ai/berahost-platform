@@ -759,6 +759,9 @@ export async function startBotProcess(
       `BERAHOST_CACHE_HIT=0`,
       `if [ -d "${nmCacheDir}" ]; then`,
       `  echo "[BERAHOST] Restoring node_modules from cache (${cacheKey})..."`,
+      // Remove a stale file or partial directory before restoring hard links;
+      // otherwise pnpm/npm can fail with ENOTDIR at node_modules.
+      `  rm -rf "${deployPath}/node_modules"`,
       `  cp -al "${nmCacheDir}" "${deployPath}/node_modules" 2>/dev/null || true`,
       `  BERAHOST_CACHE_HIT=1`,
       `fi`,
@@ -868,11 +871,29 @@ export async function startBotProcess(
       `}`,
     ].join("\n");
 
+    // A successful package-manager exit is not sufficient for native modules:
+    // optional Linux bindings can still be absent. Treat both loads as a hard
+    // gate and never cache or launch a deployment that cannot require them.
+    const nativeVerifyFn = [
+      `__bh_verify_native() {`,
+      `  node --input-type=commonjs -e "require('@napi-rs/canvas'); console.log('[BERAHOST] @napi-rs/canvas-linux-x64-gnu OK')" 2>/dev/null || {`,
+      `    echo "[BERAHOST] ERROR: @napi-rs/canvas-linux-x64-gnu failed to load"`,
+      `    return 1`,
+      `  }`,
+      `  node --input-type=commonjs -e "require('sharp'); console.log('[BERAHOST] sharp linux-x64 OK')" 2>/dev/null || {`,
+      `    echo "[BERAHOST] ERROR: sharp failed to load"`,
+      `    return 1`,
+      `  }`,
+      `  echo "[BERAHOST] Native dependency checks passed"`,
+      `}`,
+    ].join("\n");
+
     const lockfileInstall = useNpmLockInstall
       ? `${npmInstallEnv}npm ci --include=optional --no-audit --no-fund --registry=https://registry.npmjs.org 2>&1`
       : `${npmInstallEnv}npm install --include=optional --legacy-peer-deps --no-audit --no-fund --registry=https://registry.npmjs.org 2>&1`;
     const cachedInstall = `${npmInstallEnv}npm install --prefer-offline --include=optional --no-audit --no-fund --registry=https://registry.npmjs.org 2>&1`;
     const npmInstallCmd = [
+      nativeVerifyFn,
       sharpFixFn,
       heartbeatCmd,
       `__BH_INSTALL_RC=0`,
@@ -916,6 +937,12 @@ export async function startBotProcess(
       // Replit's package-firewall.replit.local proxy (EAI_AGAIN in production).
       `  ${lockfileInstall} || __BH_INSTALL_RC=$?`,
       `  if [ "$__BH_INSTALL_RC" -eq 0 ]; then __bh_fix_sharp; fi`,
+      `fi`,
+      `if [ "$__BH_INSTALL_RC" -eq 0 ] && ! __bh_verify_native; then`,
+      `  echo "[BERAHOST] Native dependency check failed — clearing cache and reinstalling..."`,
+      `  rm -rf "${nmCacheDir}" node_modules 2>/dev/null || true`,
+      `  ${lockfileInstall} || __BH_INSTALL_RC=$?`,
+      `  if [ "$__BH_INSTALL_RC" -eq 0 ]; then __bh_fix_sharp; __bh_verify_native || __BH_INSTALL_RC=$?; fi`,
       `fi`,
       heartbeatStop,
       `if [ "$__BH_INSTALL_RC" -ne 0 ]; then echo "[BERAHOST] Dependency installation failed (exit $__BH_INSTALL_RC)."; exit "$__BH_INSTALL_RC"; fi`,
