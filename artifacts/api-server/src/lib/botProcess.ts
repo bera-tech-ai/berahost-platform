@@ -948,6 +948,34 @@ export async function startBotProcess(
       `if [ "$__BH_INSTALL_RC" -ne 0 ]; then echo "[BERAHOST] Dependency installation failed (exit $__BH_INSTALL_RC)."; exit "$__BH_INSTALL_RC"; fi`,
     ].join("\n");
 
+    // Some bot runtimes invoke `pnpm add` themselves. pnpm rejects
+    // --frozen-lockfile for the add command, and the flag can be injected by
+    // a wrapper/config outside the bot source. Put a narrow shim first on
+    // PATH so only that invalid add flag is removed; pnpm install commands
+    // remain unchanged.
+    const pnpmCompatShim = [
+      `mkdir -p "${deployPath}/.berahost-bin"`,
+      `BERAHOST_REAL_PNPM=$(command -v pnpm || true)`,
+      `if [ -n "$BERAHOST_REAL_PNPM" ] && [ "$BERAHOST_REAL_PNPM" != "${deployPath}/.berahost-bin/pnpm" ]; then`,
+      `  cat > "${deployPath}/.berahost-bin/pnpm" <<'__BERAHOST_PNPM_SHIM__'`,
+      `#!/usr/bin/env bash`,
+      `set -e`,
+      `real="\${BERAHOST_REAL_PNPM:?BERAHOST_REAL_PNPM is not set}"`,
+      `if [ "\${1:-}" = "add" ]; then`,
+      `  args=()`,
+      `  for arg in "$@"; do`,
+      `    case "$arg" in --frozen-lockfile|--frozen-lockfile=*) echo "[BERAHOST] Removed invalid --frozen-lockfile from pnpm add" >&2 ;; *) args+=("$arg") ;; esac`,
+      `  done`,
+      `  exec "$real" "\${args[@]}"`,
+      `fi`,
+      `exec "$real" "$@"`,
+      `__BERAHOST_PNPM_SHIM__`,
+      `  chmod +x "${deployPath}/.berahost-bin/pnpm"`,
+      `  export BERAHOST_REAL_PNPM`,
+      `  export PATH="${deployPath}/.berahost-bin:$PATH"`,
+      `fi`,
+    ].join("\n");
+
     // ─── Pre-injection script ────────────────────────────────────────────────
     // Some bots (e.g. Atassa-MD) read settings from SQLite ONCE at startup and
     // cache them in memory. Our normal post-start injection fires too late in
@@ -1256,6 +1284,7 @@ for (const candidate of candidates) {
     }
 
     const botProcess = spawn("bash", ["-c", [
+      pnpmCompatShim,
       nmCacheSetup,
       // Patch preload.js for Node.js 24 BEFORE npm install so a fresh cache
       // always contains the patched version.
