@@ -1298,6 +1298,14 @@ for (const candidate of candidates) {
       env: {
         ...process.env,
         ...envVars,
+        // Do not leak BERAHOST's workspace pnpm settings into the bot.
+        // A bot may legitimately run `pnpm add`; pnpm rejects the
+        // frozen-lockfile option for `add`, so inherited CI/config values
+        // such as npm_config_frozen_lockfile make an otherwise valid bot
+        // startup fail with "pnpm help add".
+        npm_config_frozen_lockfile: undefined as any,
+        "npm_config_frozen-lockfile": undefined as any,
+        PNPM_FROZEN_LOCKFILE: undefined as any,
         NODE_ENV: "production",
         PORT: String(botPort),
         // Give each deployment its own PM2 home in case pm2 is still used transitively
