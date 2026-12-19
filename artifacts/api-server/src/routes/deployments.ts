@@ -11,6 +11,13 @@ import { redactLogSecrets } from "../lib/redact";
 
 const router = Router();
 
+function normalizeGithubRepoUrl(value: unknown): string | null {
+  const raw = String(value ?? "").trim();
+  const match = raw.match(/^https:\/\/github\.com\/([^/]+)\/([^/#?]+?)(?:\.git)?\/?$/i);
+  if (!match) return null;
+  return `https://github.com/${match[1]}/${match[2]}`;
+}
+
 const ADMIN_PLAN = { id: "admin", name: "Administrator", maxDeployments: 9999, maxBots: 9999, maxWebApps: 9999, priceKes: 0, features: ["Administrator access"] } as const;
 function deploymentPlan(user: { isAdmin?: boolean; subscriptionPlan?: string | null }) {
   return user.isAdmin ? ADMIN_PLAN : getPlan(user.subscriptionPlan);
@@ -57,21 +64,36 @@ router.get("/deployments", requireAny("read"), async (req, res): Promise<void> =
 
 router.post("/deployments", requireAny("write"), async (req, res): Promise<void> => {
   const user = (req as any).user;
-  const { botId, envVars, customName } = req.body;
+  const { botId, envVars, customName, repoUrl, name, type } = req.body ?? {};
+  const parsedBotId = botId == null || botId === "" ? null : Number(botId);
+  const compatibilityRepoUrl = normalizeGithubRepoUrl(repoUrl);
+  const isCompatibilityRequest = parsedBotId === null && Boolean(compatibilityRepoUrl);
 
-  if (!botId || !envVars) {
-    res.status(400).json({ error: "botId and envVars are required" });
+  if (parsedBotId !== null && (!Number.isInteger(parsedBotId) || parsedBotId <= 0)) {
+    res.status(400).json({ error: "botId must be a positive integer" });
     return;
   }
-  const deploymentName = typeof customName === "string" ? customName.trim() : "";
+  if (type && type !== "bot") {
+    res.status(400).json({ error: "Only type=bot is supported by the WhatsApp deployment endpoint" });
+    return;
+  }
+  if (parsedBotId === null && !compatibilityRepoUrl) {
+    res.status(400).json({ error: "botId and envVars are required, or provide a public GitHub repoUrl" });
+    return;
+  }
+
+  const deploymentEnvVars = envVars && typeof envVars === "object" && !Array.isArray(envVars)
+    ? Object.fromEntries(Object.entries(envVars).filter(([key, value]) => /^[A-Z][A-Z0-9_]{0,127}$/.test(key) && typeof value === "string")) as Record<string, string>
+    : isCompatibilityRequest ? {} : null;
+  if (!deploymentEnvVars) {
+    res.status(400).json({ error: "envVars must be an object of environment-variable values" });
+    return;
+  }
+  const deploymentName = typeof customName === "string"
+    ? customName.trim()
+    : (typeof name === "string" ? name.trim() : "");
   if (deploymentName.length > 100) {
     res.status(400).json({ error: "Deployment name must be 100 characters or fewer" });
-    return;
-  }
-
-  const [bot] = await db.select().from(botsTable).where(eq(botsTable.id, botId));
-  if (!bot) {
-    res.status(404).json({ error: "Bot not found" });
     return;
   }
 
@@ -80,6 +102,46 @@ router.post("/deployments", requireAny("write"), async (req, res): Promise<void>
     res.status(402).json({ error: "An active monthly subscription is required before deploying a bot." });
     return;
   }
+
+  let bot;
+  if (parsedBotId !== null) {
+    [bot] = await db.select().from(botsTable).where(eq(botsTable.id, parsedBotId));
+  } else {
+    // Compatibility for cloud-bera's owner-only deploy tool, which sends
+    // { repoUrl, name, type } instead of the dashboard's { botId, envVars }.
+    [bot] = await db.select().from(botsTable).where(eq(botsTable.repoUrl, compatibilityRepoUrl!));
+    if (!bot) {
+      const repoName = compatibilityRepoUrl!.split("/").pop() || "custom-bot";
+      const isCloudBera = /github\.com\/bera-tech-ai\/cloud-bera$/i.test(compatibilityRepoUrl!);
+      [bot] = await db.insert(botsTable).values({
+        name: deploymentName || repoName,
+        repoUrl: compatibilityRepoUrl!,
+        description: isCloudBera
+          ? "Bera AI WhatsApp bot from the cloud-bera repository. Uses Node.js 22+, npm ci, and phone-number pairing."
+          : `Custom public GitHub WhatsApp bot: ${compatibilityRepoUrl}`,
+        platform: "whatsapp",
+        isFeatured: false,
+        requiredVars: isCloudBera
+          ? { WHATSAPP_PAIRING_NUMBER: "WhatsApp number with country code, digits only", OWNER_IDS: "Owner number(s), digits only" }
+          : {},
+        optionalVars: isCloudBera
+          ? { GROQ_API_KEY: "Optional Groq API key", GEMINI_API_KEY: "Optional Gemini API key", BERAHOST_API_KEY: "Optional BERAHOST API key used by the bot's owner tools" }
+          : {},
+        sessionGuideUrl: null,
+        sessionPrefix: null,
+        sqliteSettingsPaths: [],
+        systemDeps: [],
+        installPackages: [],
+        startCommand: "npm start",
+        version: 1,
+      } as any).returning();
+    }
+  }
+  if (!bot) {
+    res.status(404).json({ error: "Bot not found" });
+    return;
+  }
+
   const plan = deploymentPlan(dbUser);
   const existingDeployments = await db.select({ id: deploymentsTable.id }).from(deploymentsTable).where(eq(deploymentsTable.userId, user.id));
   if (existingDeployments.length >= plan.maxBots) {
@@ -88,7 +150,7 @@ router.post("/deployments", requireAny("write"), async (req, res): Promise<void>
   }
 
   // Validate SESSION_ID against the bot's declared prefix (if any)
-  const sessionId = envVars.SESSION_ID;
+  const sessionId = deploymentEnvVars.SESSION_ID;
   const requiredPrefix = bot.sessionPrefix as string | null | undefined;
   if (sessionId && requiredPrefix && !sessionId.startsWith(requiredPrefix)) {
     res.status(400).json({ error: `SESSION_ID must start with '${requiredPrefix}' for ${bot.name}` });
@@ -104,7 +166,7 @@ router.post("/deployments", requireAny("write"), async (req, res): Promise<void>
     .values({
       userId: user.id,
       botId: bot.id,
-      envVars,
+      envVars: deploymentEnvVars,
       sessionIdLocked: true,
       sessionIdHash,
       status: "stopped",
@@ -114,11 +176,14 @@ router.post("/deployments", requireAny("write"), async (req, res): Promise<void>
     .returning();
 
   // Start the bot process async (don't await)
-  startBotProcess(deployment.id, bot.repoUrl, envVars as Record<string, string>).catch((err) => {
+  startBotProcess(deployment.id, bot.repoUrl, deploymentEnvVars).catch((err) => {
     req.log.error({ err, deploymentId: deployment.id }, "Bot process start failed");
   });
 
-  res.status(201).json(serializeDeployment(deployment, bot, Boolean((req as any).apiKey)));
+  res.status(201).json({
+    ...serializeDeployment(deployment, bot, Boolean((req as any).apiKey)),
+    compatibility: isCompatibilityRequest ? "repoUrl deployment request accepted" : undefined,
+  });
 });
 
 router.get("/deployments/:id", requireAny("read"), async (req, res): Promise<void> => {

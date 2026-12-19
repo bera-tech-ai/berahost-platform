@@ -568,6 +568,25 @@ export async function startBotProcess(
 ): Promise<{ pid: number }> {
   const deployPath = `/tmp/berahost_dep_${deploymentId}`;
 
+  // cloud-bera uses WHATSAPP_PAIRING_NUMBER and OWNER_IDS.  The older
+  // BERAHOST form uses PHONE_NUMBER / OWNER_NUMBER, so normalize both forms
+  // before writing .env or spawning the child process.
+  const pairingNumber = String(
+    envVars.WHATSAPP_PAIRING_NUMBER ||
+    envVars.PHONE_NUMBER ||
+    envVars.OWNER_NUMBER ||
+    envVars.OWNER ||
+    envVars.OWNER_IDS ||
+    "",
+  ).replace(/\D/g, "");
+  if (pairingNumber) {
+    if (!envVars.WHATSAPP_PAIRING_NUMBER) envVars.WHATSAPP_PAIRING_NUMBER = pairingNumber;
+    if (!envVars.OWNER_IDS) envVars.OWNER_IDS = pairingNumber;
+  }
+  if (!envVars.BERA_SESSION_DIR) {
+    envVars.BERA_SESSION_DIR = path.join(deployPath, "session");
+  }
+
   // Double-deploy guard: if this deploymentId is already being started, skip silently.
   // This prevents the user clicking Deploy twice or auto-restart racing with a manual start.
   if (startingDeployments.has(deploymentId)) {
@@ -707,8 +726,24 @@ export async function startBotProcess(
     // means subsequent deploys of the same bot skip the full npm download.
     // Hard links inside /tmp are instantaneous — no actual data copy, just
     // new directory entries pointing to the same inodes.
-    const cacheKey = `bot_${depInfo?.botId ?? "0"}`;
+    const packageJsonPath = path.join(deployPath, "package.json");
+    let packageJson: { name?: string; engines?: { node?: string }; scripts?: { start?: string }; packageManager?: string } = {};
+    try { packageJson = JSON.parse(await fs.readFile(packageJsonPath, "utf8")); } catch { /* start command fallback handles this */ }
+    const hasNpmLock = await fs.access(path.join(deployPath, "package-lock.json")).then(() => true).catch(() => false);
+    const isCloudBera = /github\.com\/bera-tech-ai\/cloud-bera(?:\.git)?\/?$/i.test(repoUrl)
+      || packageJson.name === "bera-ai-v3";
+    const nodeMajor = Number(process.versions.node.split(".")[0]);
+    if (isCloudBera && (nodeMajor < 22 || (nodeMajor === 22 && Number(process.versions.node.split(".")[1]) < 12))) {
+      throw new Error(`cloud-bera requires Node.js >=22.12.0; BERAHOST is running ${process.version}.`);
+    }
+
+    // Never reuse a native-module cache across Node major versions or CPU
+    // architectures.  cloud-bera has a package-lock.json, so it gets a clean
+    // npm ci install instead of the old pnpm/--ignore-scripts path.
+    const cacheKey = `bot_${depInfo?.botId ?? "0"}_node${nodeMajor}_${process.platform}_${process.arch}`;
     const nmCacheDir = `/tmp/berahost_nm_cache/${cacheKey}`;
+    const useNpmLockInstall = hasNpmLock || isCloudBera;
+    const useDependencyCache = !useNpmLockInstall;
     // When the node_modules cache is present we restore it via hard links (instant)
     // and then run `npm install --prefer-offline --ignore-scripts`.
     // The --ignore-scripts flag is critical: native modules like better-sqlite3 and
@@ -720,15 +755,18 @@ export async function startBotProcess(
     //
     // On a FIRST install (no cache) we do NOT skip scripts — native modules need
     // their postinstall steps to download/compile the correct binary for this host.
-    const nmCacheSetup = [
+    const nmCacheSetup = useDependencyCache ? [
       `BERAHOST_CACHE_HIT=0`,
       `if [ -d "${nmCacheDir}" ]; then`,
       `  echo "[BERAHOST] Restoring node_modules from cache (${cacheKey})..."`,
       `  cp -al "${nmCacheDir}" "${deployPath}/node_modules" 2>/dev/null || true`,
       `  BERAHOST_CACHE_HIT=1`,
       `fi`,
+    ].join("\n") : [
+      `BERAHOST_CACHE_HIT=0`,
+      `echo "[BERAHOST] Clean npm install selected (${hasNpmLock ? "package-lock.json detected" : "cloud-bera runtime"})"`,
     ].join("\n");
-    const nmCacheSave = [
+    const nmCacheSave = useDependencyCache ? [
       `echo "[BERAHOST] Updating node_modules cache..."`,
       `mkdir -p /tmp/berahost_nm_cache`,
       // Use a unique tmp name keyed by PID to avoid concurrent-restart mv collisions
@@ -742,7 +780,7 @@ export async function startBotProcess(
       `[ -d "${nmCacheDir}" ] && mv "${nmCacheDir}" "${nmCacheDir}.old" 2>/dev/null || true`,
       `mv "$BERAHOST_CACHE_TMP" "${nmCacheDir}" 2>/dev/null && rm -rf "${nmCacheDir}.old" 2>/dev/null || true`,
       `echo "[BERAHOST] Cache updated."`,
-    ].join("\n");
+    ].join("\n") : `true`;
     // npm install command varies by whether the cache was hit.
     // After a cache-hit install we run a quick integrity check: try to load a
     // handful of common bot dependencies.  If any fail (e.g. fs-extra lib/
@@ -758,13 +796,13 @@ export async function startBotProcess(
     //   --no-sandbox and a system Chromium if available).  Skipping the download
     //   lets the rest of the install complete in seconds.
     // PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: same rationale for playwright.
-    // NPM_CONFIG_OPTIONAL=false: prevents native optional deps (sharp, canvas)
-    //   from aborting the install if they fail to compile.
+    // Keep optional dependencies enabled.  cloud-bera declares native packages
+    // and needs npm to select the correct Linux x64 binaries.
     const npmInstallEnv =
       `PUPPETEER_SKIP_DOWNLOAD=true ` +
       `PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true ` +
       `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 ` +
-      `npm_config_optional=false ` +
+      `npm_config_include=optional ` +
       // Force public npm registry — Replit's package-firewall.replit.local proxy
       // only exists in the dev environment and causes EAI_AGAIN in production.
       `npm_config_registry=https://registry.npmjs.org `;
@@ -830,11 +868,16 @@ export async function startBotProcess(
       `}`,
     ].join("\n");
 
+    const lockfileInstall = useNpmLockInstall
+      ? `${npmInstallEnv}npm ci --include=optional --no-audit --no-fund --registry=https://registry.npmjs.org 2>&1`
+      : `${npmInstallEnv}npm install --include=optional --legacy-peer-deps --no-audit --no-fund --registry=https://registry.npmjs.org 2>&1`;
+    const cachedInstall = `${npmInstallEnv}npm install --prefer-offline --include=optional --no-audit --no-fund --registry=https://registry.npmjs.org 2>&1`;
     const npmInstallCmd = [
       sharpFixFn,
       heartbeatCmd,
+      `__BH_INSTALL_RC=0`,
       `if [ "$BERAHOST_CACHE_HIT" = "1" ]; then`,
-      `  ${npmInstallEnv}pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
+      `  ${cachedInstall} || __BH_INSTALL_RC=$?`,
       // Integrity check — verify that key modules actually resolve correctly.
       // Checks ONLY modules listed in the bot's own package.json so that bots
       // that don't have (e.g.) fs-extra never fail the check spuriously.
@@ -857,8 +900,8 @@ export async function startBotProcess(
       // "Exit handler never called!" even with --ignore-scripts, leaving
       // @whiskeysockets/baileys uninstalled. pnpm does not have this bug,
       // is faster (content-addressable store), and handles peer deps cleanly.
-      `    ${npmInstallEnv}pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
-      `    __bh_fix_sharp`,
+      `    ${lockfileInstall} || __BH_INSTALL_RC=$?`,
+      `    if [ "$__BH_INSTALL_RC" -eq 0 ]; then __bh_fix_sharp; fi`,
       `  fi`,
       // Always verify sharp's native binary after a cache-hit install.
       // pnpm rebuild silently fails when build tools are missing, so we
@@ -871,10 +914,11 @@ export async function startBotProcess(
       `  rm -rf node_modules 2>/dev/null || true`,
       // Same rationale: pnpm instead of npm, explicit public registry to avoid
       // Replit's package-firewall.replit.local proxy (EAI_AGAIN in production).
-      `  ${npmInstallEnv}pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
-      `  __bh_fix_sharp`,
+      `  ${lockfileInstall} || __BH_INSTALL_RC=$?`,
+      `  if [ "$__BH_INSTALL_RC" -eq 0 ]; then __bh_fix_sharp; fi`,
       `fi`,
       heartbeatStop,
+      `if [ "$__BH_INSTALL_RC" -ne 0 ]; then echo "[BERAHOST] Dependency installation failed (exit $__BH_INSTALL_RC)."; exit "$__BH_INSTALL_RC"; fi`,
     ].join("\n");
 
     // ─── Pre-injection script ────────────────────────────────────────────────

@@ -543,6 +543,30 @@ async function seedDatabase() {
       startCommand:    "npm start",
       version:         1,
     },
+    {
+      name:         "Bera AI — cloud-bera",
+      repoUrl:      "https://github.com/bera-tech-ai/cloud-bera",
+      description:  "Bera AI's current CommonJS WhatsApp bot. BERAHOST installs its package-lock.json with npm ci, keeps native optional dependencies enabled, maps phone-number pairing variables, and restores the Baileys session across restarts.",
+      platform:     "whatsapp",
+      isFeatured:   true,
+      requiredVars: {
+        WHATSAPP_PAIRING_NUMBER: "WhatsApp number with country code, digits only e.g. 254712345678",
+        OWNER_IDS:               "Owner WhatsApp number(s), digits only; comma-separated for multiple owners",
+      },
+      optionalVars: {
+        GROQ_API_KEY:      "Optional Groq API key for AI replies",
+        GEMINI_API_KEY:    "Optional Gemini API key",
+        BERAHOST_API_URL:  "BERAHOST API URL used by the bot's owner-only hosting tools",
+        BERAHOST_API_KEY:  "Optional BERAHOST API key used by the bot's owner-only hosting tools",
+      },
+      sessionGuideUrl: null,
+      sessionPrefix:   null,
+      sqliteSettingsPaths: [],
+      systemDeps:      [],
+      installPackages: [],
+      startCommand:    "npm start",
+      version:         1,
+    },
   ];
 
   let seededCount = 0;
