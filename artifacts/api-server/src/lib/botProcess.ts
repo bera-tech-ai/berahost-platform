@@ -845,6 +845,7 @@ export async function startBotProcess(
       `  cat > "${deployPath}/.berahost-bin/pnpm" <<'__BERAHOST_PNPM_SHIM__'`,
       `#!/usr/bin/env bash`,
       `set -e`,
+      `unset npm_config_frozen_lockfile npm_config_frozen-lockfile PNPM_FROZEN_LOCKFILE`,
       `real="\${BERAHOST_REAL_PNPM:?BERAHOST_REAL_PNPM is not set}"`,
       `if [ "\${1:-}" = "add" ]; then`,
       `  args=()`,
@@ -862,6 +863,7 @@ export async function startBotProcess(
       `  cat > "${deployPath}/.berahost-bin/corepack" <<'__BERAHOST_COREPACK_SHIM__'`,
       `#!/usr/bin/env bash`,
       `set -e`,
+      `unset npm_config_frozen_lockfile npm_config_frozen-lockfile PNPM_FROZEN_LOCKFILE`,
       `real="\${BERAHOST_REAL_COREPACK:?BERAHOST_REAL_COREPACK is not set}"`,
       `if [ "\${1:-}" = "pnpm" ] && [ "\${2:-}" = "add" ]; then`,
       `  args=("$@")`,
@@ -953,15 +955,34 @@ try {
   }
 } catch (_) {}
 
-// Some install/runtime code bypasses PATH and invokes pnpm via an absolute
-// path or through child_process.execFile. Normalize only pnpm add and
-// corepack pnpm add; never alter pnpm install commands.
+// Some install/runtime code bypasses PATH, invokes pnpm through an absolute
+// path, uses a shell command, or inherits npm's frozen-lockfile config.
+// Normalize only pnpm add; never alter pnpm install commands.
 try {
   const cp = require('node:child_process');
+  const frozenKeys = ['npm_config_frozen_lockfile', 'npm_config_frozen-lockfile', 'PNPM_FROZEN_LOCKFILE'];
+  for (const key of frozenKeys) delete process.env[key];
+  const cleanOptions = (value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !value.env) return value;
+    const env = { ...value.env };
+    for (const key of frozenKeys) delete env[key];
+    return { ...value, env };
+  };
+  const normalizeShell = (value) => {
+    const text = String(value || '');
+    if (!/\bpnpm\s+add\b/.test(text)) return value;
+    return text
+      .replace(/(^|\s)--frozen-lockfile(?:=\S+)?(?=\s|$|[;&|])/g, '$1')
+      .replace(/[ \t]{2,}/g, ' ');
+  };
   const normalize = (command, args) => {
     const cmd = String(command || '');
     const base = cmd.split(/[\\\\/]/).pop();
-    const a = Array.isArray(args) ? args.slice() : args;
+    if (/\bpnpm\s+add\b/.test(cmd)) return [normalizeShell(cmd), cleanOptions(args)];
+    const a = Array.isArray(args) ? args.slice() : cleanOptions(args);
+    if (Array.isArray(a) && /^(?:sh|bash|zsh)$/.test(base)) {
+      return [cmd, a.map((value, index) => index === 1 ? normalizeShell(value) : value)];
+    }
     const offset = base === 'corepack' && Array.isArray(a) && a[0] === 'pnpm' ? 1 : 0;
     if (!Array.isArray(a) || !['pnpm', 'corepack'].includes(base) || a[offset] !== 'add') return [cmd, a];
     return [cmd, a.filter((v, i) => i < offset + 1 || !/^--frozen-lockfile(?:=|$)/.test(String(v)))];
@@ -972,6 +993,13 @@ try {
     cp[name] = function(command, args, ...rest) {
       const [nextCommand, nextArgs] = normalize(command, args);
       return original.call(this, nextCommand, nextArgs, ...rest);
+    };
+  }
+  for (const name of ['exec', 'execSync']) {
+    const original = cp[name];
+    if (typeof original !== 'function') continue;
+    cp[name] = function(command, options, ...rest) {
+      return original.call(this, normalizeShell(command), cleanOptions(options), ...rest);
     };
   }
 } catch (_) {}
