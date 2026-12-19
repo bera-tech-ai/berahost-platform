@@ -587,6 +587,22 @@ export async function startBotProcess(
   intentionallyStopped.delete(deploymentId);
   stopRequested.delete(deploymentId);
 
+  // A previous API process may have lost its in-memory ChildProcess handle
+  // while its clone/install shell continued running. Use a generation file
+  // and process-path cleanup so only the newest start can reach bot launch.
+  const generationPath = `/tmp/berahost_dep_${deploymentId}.generation`;
+  const generation = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+  await fs.writeFile(generationPath, generation);
+  const staleProcessPattern = `[b]erahost_dep_${deploymentId}`;
+  try {
+    await execAsync(
+      `pkill -TERM -f '${staleProcessPattern}' 2>/dev/null || true; ` +
+      `sleep 0.5; pkill -KILL -f '${staleProcessPattern}' 2>/dev/null || true`,
+      { timeout: 5000 }
+    );
+    await emitLog(deploymentId, `[BERAHOST] Cleared stale deployment processes before start.`, "info").catch(() => {});
+  } catch { /* no stale process or pkill unavailable */ }
+
   // Update status to deploying
   await db
     .update(deploymentsTable)
@@ -812,7 +828,7 @@ export async function startBotProcess(
     const npmInstallCmd = [
       nativeVerifyFn,
       `__bh_install_native() {`,
-      `  ${npmInstallEnv}pnpm install --prefer-offline --no-frozen-lockfile --include=optional --config.optional=true --registry=https://registry.npmjs.org 2>&1 || return 1`,
+      `  ${npmInstallEnv}npm install --prefer-offline --legacy-peer-deps --no-audit --no-fund --include=optional --registry=https://registry.npmjs.org 2>&1 || return 1`,
       `  __bh_verify_native`,
       `}`,
       heartbeatCmd,
@@ -1238,6 +1254,15 @@ for (const candidate of candidates) {
       return { pid: -1 };
     }
 
+    let activeGeneration = "";
+    try { activeGeneration = (await fs.readFile(generationPath, "utf8")).trim(); } catch { /* generation file may be removed during shutdown */ }
+    if (activeGeneration !== generation || stopRequested.has(deploymentId)) {
+      startingDeployments.delete(deploymentId);
+      releasePort(deploymentId);
+      await emitLog(deploymentId, `[BERAHOST] Start cancelled because a newer deployment generation superseded it.`, "info").catch(() => {});
+      return { pid: -1 };
+    }
+
     const botProcess = spawn("bash", ["-c", [
       pnpmCompatShim,
       nmCacheSetup,
@@ -1567,6 +1592,9 @@ for (const candidate of candidates) {
 
     // Handle exit — any exit that wasn't triggered by the user is treated as a crash
     botProcess.on("exit", async (code, signal) => {
+      let isCurrentGeneration = false;
+      try { isCurrentGeneration = (await fs.readFile(generationPath, "utf8")).trim() === generation; } catch { /* stale generation */ }
+      if (!isCurrentGeneration) return;
       runningProcesses.delete(deploymentId);
       clearWatchdog(deploymentId); // stop the silence timer
       connectedDeployments.delete(deploymentId); // reset to startup phase for next run
