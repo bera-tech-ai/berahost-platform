@@ -42,7 +42,12 @@ process.on("uncaughtException", (err: Error) => {
 // killing bot child processes. Only pings through the PUBLIC domain count;
 // localhost pings are invisible to the router. Resolve the public base from
 // env first, then the Host of the first real inbound request (persisted in
-// platform_settings so it survives restarts), localhost only as last resort.
+// platform_settings so it survives restarts), then the hardcoded current
+// published URL below — so keepalive works from the very first boot, before
+// any page visit, and never falls back to localhost-only. Update this URL
+// whenever BeraHost is republished under a new Manus domain (or set
+// PLATFORM_URL in env, which always wins over it).
+const FALLBACK_PUBLIC_BASE = "https://berahost-nc73wlqg.manus.space";
 let capturedPublicBase: string | null = null;
 let persistedPublicBase: string | null = null;
 
@@ -68,6 +73,8 @@ function selectKeepaliveTarget(port: number): { url: string; source: string; isP
     if (base) return { url: `${base}/api/healthz`, source: key, isPublic: true };
   }
   if (capturedPublicBase) return { url: `${capturedPublicBase}/api/healthz`, source: "inbound-request-host", isPublic: true };
+  const fallback = normalizePublicBase(FALLBACK_PUBLIC_BASE);
+  if (fallback) return { url: `${fallback}/api/healthz`, source: "hardcoded-fallback", isPublic: true };
   if (persistedPublicBase) return { url: `${persistedPublicBase}/api/healthz`, source: "persisted-request-host", isPublic: true };
   return { url: `http://localhost:${port}/api/healthz`, source: "localhost-fallback", isPublic: false };
 }
@@ -311,7 +318,8 @@ async function main() {
     // Ping the PUBLIC /api/healthz so the autoscale router sees traffic and
     // does not scale to zero (which kills bot children). Target is resolved
     // on every ping: env (PLATFORM_URL etc.) -> captured inbound Host ->
-    // persisted Host -> localhost (warned loudly, does NOT prevent sleep).
+    // hardcoded FALLBACK_PUBLIC_BASE -> persisted Host -> localhost
+    // (warned loudly, does NOT prevent sleep).
     const intervalMs = Math.min(60_000, Math.max(10_000, Number(process.env["KEEPALIVE_INTERVAL_MS"]) || 25_000));
     let lastTarget = "";
     let lastOk: boolean | null = null;
