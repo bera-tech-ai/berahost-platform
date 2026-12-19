@@ -597,7 +597,11 @@ export async function startBotProcess(
   try {
     await execAsync(
       `pkill -TERM -f '${staleProcessPattern}' 2>/dev/null || true; ` +
-      `sleep 0.5; pkill -KILL -f '${staleProcessPattern}' 2>/dev/null || true`,
+      `for proc_dir in /proc/[0-9]*; do pid="\${proc_dir##*/}"; ` +
+      `if [ "\$(readlink "\$proc_dir/cwd" 2>/dev/null)" = "${deployPath}" ]; then kill -TERM "\$pid" 2>/dev/null || true; fi; done; ` +
+      `sleep 0.5; pkill -KILL -f '${staleProcessPattern}' 2>/dev/null || true; ` +
+      `for proc_dir in /proc/[0-9]*; do pid="\${proc_dir##*/}"; ` +
+      `if [ "\$(readlink "\$proc_dir/cwd" 2>/dev/null)" = "${deployPath}" ]; then kill -KILL "\$pid" 2>/dev/null || true; fi; done`,
       { timeout: 5000 }
     );
     await emitLog(deploymentId, `[BERAHOST] Cleared stale deployment processes before start.`, "info").catch(() => {});
@@ -1166,6 +1170,27 @@ for (const candidate of candidates) {
       `fi`,
     ].join("\n");
 
+    // cloud-bera's call-gate imports stripBotAddress from router.js, but an
+    // older public revision defines the helper without exporting it. Add the
+    // missing export in the deployment copy only; do not modify the user's
+    // GitHub repository for this compatibility repair.
+    const cloudBeraRouterCompatCmd = [
+      `if [ -f "./src/core/router.js" ]; then`,
+      `  node --input-type=commonjs <<'__BH_ROUTER_COMPAT_EOF__'`,
+      `const fs = require('fs');`,
+      `const file = './src/core/router.js';`,
+      `let code = fs.readFileSync(file, 'utf8');`,
+      `const start = code.indexOf('module.exports = {');`,
+      `const end = start >= 0 ? code.indexOf('};', start) : -1;`,
+      `if (code.includes('function stripBotAddress') && start >= 0 && end >= 0 && !code.slice(start, end).includes('stripBotAddress')) {`,
+      `  code = code.slice(0, start) + code.slice(start, end).replace('module.exports = {', 'module.exports = { stripBotAddress,') + code.slice(end);`,
+      `  fs.writeFileSync(file, code);`,
+      `  console.log('[BERAHOST] Patched cloud-bera router export compatibility');`,
+      `}`,
+      `__BH_ROUTER_COMPAT_EOF__`,
+      `fi`,
+    ].join("\n");
+
     // ─── Wolf bot: set up "core" directory before launch ─────────────────────
     // Wolf core setup strategy:
     //
@@ -1270,6 +1295,7 @@ for (const candidate of candidates) {
       // Patch preload.js for Node.js 24 BEFORE npm install so a fresh cache
       // always contains the patched version.
       preloadPatchCmd,
+      cloudBeraRouterCompatCmd,
       wolfPatchCmd,
       npmInstallCmd,
       // The shell continues after a failed command unless explicitly stopped.
